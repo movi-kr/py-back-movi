@@ -13,6 +13,9 @@ dist/
 .env.*
 !.env.example
 
+# DB 비밀번호 파일 (scripts/init-local-secrets.sh로 생성)
+secrets/
+
 # 도구 캐시
 .pytest_cache/
 .ruff_cache/

@@ -4,7 +4,7 @@ MOVI 중고차 통합검색·AI 분석 플랫폼의 Python 백엔드입니다.
 
 메인 백엔드는 Spring Boot이며, 이 서비스는 **데이터 수집**과 향후 **Python 기반 AI 분석**을 담당합니다.
 
-> 현재 운영 서버와 운영 PostgreSQL은 아직 구축되지 않았습니다. 로컬 개발용 PostgreSQL은 Docker Compose로 실행합니다.
+> PostgreSQL은 MOVI 서버의 `movi-postgres`를 Spring Boot와 공유하며, 전용 계정 `movi_ingestion`으로 접속합니다. 로컬·CI에서는 `compose.local.yaml`로 같은 구성의 임시 DB를 띄웁니다.
 
 ## 기술 스택
 
@@ -16,7 +16,7 @@ MOVI 중고차 통합검색·AI 분석 플랫폼의 Python 백엔드입니다.
 | 패키지 관리 | uv |
 | 테스트 | pytest |
 | Lint / Format | Ruff |
-| 로컬 개발환경 | Docker Compose, PostgreSQL 18 |
+| 컨테이너 / DB | Docker Compose, PostgreSQL 18.7 (서버 공유) |
 
 ## 사전 준비
 
@@ -46,56 +46,82 @@ curl http://127.0.0.1:8000/health/live
 
 API 문서: http://127.0.0.1:8000/docs
 
+## DB 구성
+
+PostgreSQL은 MOVI 서버의 기존 `movi-postgres`(Compose 프로젝트 `movi`, `/opt/movi/compose`)를 Spring Boot와 **공유**하고, 계정과 스키마는 분리합니다.
+
+| 계정 | 사용처 | `public` (Spring 소유) | `ingestion` (Python 소유) |
+| --- | --- | --- | --- |
+| `movi_app` | Spring Boot | 소유 (테이블 생성·변경·CRUD) | 읽기 전용 (이후 생성 테이블 포함) |
+| `movi_ingestion` | FastAPI / Worker / Alembic | 접근 불가 | 소유 (테이블 생성·변경·CRUD), 기본 `search_path` |
+| `postgres` | 관리자 | 앱에서 사용하지 않음 | |
+
+- 계정·스키마·권한은 `docker/postgres/initdb/`의 스크립트로 생성합니다. 서버 `/opt/movi/config/postgres/initdb/`와 **같은 내용**을 유지합니다.
+- `ingestion-role.psql`은 멱등이라 이미 초기화된 DB에도 다시 실행할 수 있습니다.
+- 비밀번호는 저장소·이미지·환경변수·로그에 남기지 않습니다. Compose secret → `/run/secrets/movi_ingestion_password`로 주입합니다.
+
 ## Docker Compose로 실행하기
 
-운영 서버나 외부 DB 없이 로컬에서 PostgreSQL과 FastAPI를 함께 실행합니다.
+`api`와 `worker`는 같은 이미지(`movi/py-back:0.1.0`, non-root uid `10002`)를 사용하며 실행 명령만 다릅니다.
+Worker는 `worker` profile로 분리되어 있어 기본 `up`에서는 실행되지 않습니다 (처리 로직은 #4에서 구현).
 
-| 서비스 | 설명 | 호스트 포트 |
-| --- | --- | --- |
-| `postgres` | 개발용 로컬 PostgreSQL 18 (Healthcheck 포함) | `127.0.0.1:5432` |
-| `api` | FastAPI 서버 | `127.0.0.1:8000` |
-| `worker` | 수집 Worker (`worker` profile, #4에서 구현 예정) | - |
+### 서버 (MOVI VM) — 공유 DB 사용
 
-`api`와 `worker`는 같은 이미지(`py-back-movi:local`)를 사용하며 실행 명령만 다릅니다.
-포트는 외부에 노출되지 않도록 `127.0.0.1`에만 바인딩합니다.
+| 항목 | 값 |
+| --- | --- |
+| Compose 파일 | `compose.yaml` (프로젝트 `py-back-movi`) |
+| 네트워크 | 외부 네트워크 `movi-backend` (DB 호스트명 `postgres:5432`), DB 포트는 호스트에 공개하지 않음 |
+| DB 비밀번호 | `/opt/movi/secrets/movi_ingestion_password_pyback` (uid 10002, 0400) |
+| API 포트 | `127.0.0.1:18000` |
+| 컨테이너 보안 | 읽기 전용 루트 파일시스템, `cap_drop: ALL`, `no-new-privileges` |
+
+DB 비밀번호 사본 (최초 1회, `movi_ingestion` 비밀번호 변경 시 다시 실행 후 `--force-recreate`):
 
 ```bash
-# 환경변수 파일 생성 (POSTGRES_PASSWORD 필수)
-cp .env.example .env
-
-# 설정 검증 및 이미지 빌드
-docker compose config -q
-docker compose build
-
-# PostgreSQL 실행 → Healthcheck 통과 후 API 실행
-docker compose up -d postgres
-docker compose up -d api
-
-# 상태 및 동작 확인
-docker compose ps
-curl http://127.0.0.1:8000/health/live
-
-# 로그 확인
-docker compose logs -f api
-
-# 중지 (DB 데이터는 postgres-data 볼륨에 유지됨)
-docker compose down
-
-# DB 데이터까지 삭제
-docker compose down -v
+sudo install -o 10002 -g 10002 -m 0400 \
+  /opt/movi/secrets/movi_ingestion_password \
+  /opt/movi/secrets/movi_ingestion_password_pyback
 ```
 
-`docker compose up -d`만 실행하면 `postgres`와 `api`가 함께 실행됩니다.
-Worker는 profile로 분리되어 있어 명시적으로 실행해야 합니다.
-
 ```bash
+cp .env.example .env            # 비밀번호는 넣지 않음
+docker compose build
+docker compose up -d api
+docker compose ps
+curl http://127.0.0.1:18000/health/live
+
+# Worker (profile)
 docker compose --profile worker run --rm worker
 ```
 
-PostgreSQL 접속:
+### 로컬 · CI — 임시 PostgreSQL 포함
+
+서버 DB 없이 실행합니다. `compose.local.yaml`이 서버와 같은 버전(`postgres:18.7-bookworm`)·같은 initdb 스크립트로 PostgreSQL을 띄웁니다.
 
 ```bash
-docker compose exec postgres psql -U movi -d movi
+cp .env.example .env
+./scripts/init-local-secrets.sh   # ./secrets/* 비밀번호 파일 생성 (Git 제외)
+
+docker compose -f compose.yaml -f compose.local.yaml up -d
+curl http://127.0.0.1:8000/health/live
+
+# Worker (profile)
+docker compose -f compose.yaml -f compose.local.yaml --profile worker run --rm worker
+
+# 중지 (DB 데이터는 local-postgres-data 볼륨에 유지) / 데이터까지 삭제
+docker compose -f compose.yaml -f compose.local.yaml down
+docker compose -f compose.yaml -f compose.local.yaml down -v
+```
+
+| 서비스 | 호스트 포트 |
+| --- | --- |
+| `postgres` | `127.0.0.1:5432` |
+| `api` | `127.0.0.1:8000` |
+
+로컬 DB 접속:
+
+```bash
+docker compose -f compose.yaml -f compose.local.yaml exec -u postgres postgres psql -d movi
 ```
 
 ## 환경변수
@@ -106,11 +132,13 @@ docker compose exec postgres psql -U movi -d movi
 | `APP_ENV` | `local` | 실행 환경 (`local`, `dev`, `prod`, `test`) |
 | `DEBUG` | `false` | FastAPI 디버그 모드 |
 | `LOG_LEVEL` | `INFO` | 로그 레벨 (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) |
-| `POSTGRES_DB` | `movi` | 로컬 PostgreSQL DB 이름 (Docker Compose) |
-| `POSTGRES_USER` | `movi` | 로컬 PostgreSQL 사용자 (Docker Compose) |
-| `POSTGRES_PASSWORD` | (필수) | 로컬 PostgreSQL 비밀번호. 운영 비밀번호 사용 금지 |
-| `POSTGRES_HOST_PORT` | `5432` | 호스트에 노출할 PostgreSQL 포트 |
-| `API_HOST_PORT` | `8000` | 호스트에 노출할 API 포트 |
+| `MOVI_DB_HOST` | `postgres` | DB 호스트 |
+| `MOVI_DB_PORT` | `5432` | DB 포트 |
+| `MOVI_DB_NAME` | `movi` | DB 이름 |
+| `MOVI_DB_USERNAME` | `movi_ingestion` | DB 계정 (비밀번호는 Compose secret) |
+| `API_HOST_PORT` | `18000` | 서버 실행 시 API 호스트 포트 |
+| `LOCAL_API_HOST_PORT` | `8000` | 로컬 실행 시 API 호스트 포트 |
+| `LOCAL_DB_HOST_PORT` | `5432` | 로컬 실행 시 PostgreSQL 호스트 포트 |
 
 환경변수가 `.env` 파일보다 우선합니다.
 
@@ -134,8 +162,11 @@ app/
     ├── config.py    # 환경변수 설정 (pydantic-settings)
     └── logging.py   # 기본 로깅 설정
 tests/               # pytest 테스트
-Dockerfile           # api / worker 공용 이미지 (multi-stage, non-root)
-compose.yaml         # 로컬 개발환경 (postgres, api, worker)
+docker/postgres/initdb/  # DB 계정·스키마·권한 (서버 initdb와 동일)
+scripts/init-local-secrets.sh  # 로컬 DB 비밀번호 파일 생성
+Dockerfile           # api / worker 공용 이미지 (multi-stage, uid 10002)
+compose.yaml         # 서버 실행 (공유 DB, movi-backend)
+compose.local.yaml   # 로컬·CI 오버라이드 (임시 PostgreSQL)
 ```
 
 ## API

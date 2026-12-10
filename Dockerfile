@@ -23,14 +23,16 @@ ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-RUN groupadd --system app && useradd --system --gid app --no-create-home app
+# non-root 전용 사용자 (uid 10002 고정: 서버의 DB 비밀번호 사본 movi_ingestion_password_pyback 소유자와 일치)
+RUN groupadd --system --gid 10002 movi \
+ && useradd --system --uid 10002 --gid movi --no-create-home --shell /usr/sbin/nologin movi
 
 WORKDIR /app
 
 COPY --from=builder /app/.venv /app/.venv
 COPY app ./app
 
-USER app
+USER 10002:10002
 
 EXPOSE 8000
 
