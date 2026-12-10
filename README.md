@@ -22,7 +22,8 @@ MOVI 중고차 통합검색·AI 분석 플랫폼의 Python 백엔드입니다.
 
 - [uv](https://docs.astral.sh/uv/) 설치
 - Python 3.14 (없으면 `uv python install 3.14`로 설치)
-- Docker 및 Docker Compose v2 (컨테이너로 실행할 경우)
+- Docker 및 Docker Compose **v2.24.4 이상** (컨테이너로 실행할 경우)
+  - `compose.local.yaml`의 `!override`가 v2.24.4 이상을 요구합니다 ([Docker 문서](https://docs.docker.com/reference/compose-file/merge/#replace-value)). 버전 확인: `docker compose version`
 
 ## 시작하기
 
@@ -102,7 +103,7 @@ docker compose --profile worker run --rm worker
 cp .env.example .env
 ./scripts/init-local-secrets.sh   # ./secrets/* 비밀번호 파일 생성 (Git 제외)
 
-docker compose -f compose.yaml -f compose.local.yaml up -d
+docker compose -f compose.yaml -f compose.local.yaml up -d --build   # 변경된 소스로 이미지 재빌드
 curl http://127.0.0.1:8000/health/live
 
 # Worker (profile)

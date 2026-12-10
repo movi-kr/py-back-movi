@@ -1,10 +1,10 @@
 #!/bin/bash
 # 최초 초기화(빈 데이터 디렉터리) 시에만 실행됨.
-# movi_app: 비SUPERUSER, 최소 권한. 비밀번호는 secrets 파일에서 읽고 로그에 남기지 않음.
+# movi_app: 비SUPERUSER, 최소 권한. 비밀번호는 psql이 secrets 파일을 직접 읽음
+# (프로세스 인자·환경변수·로그에 남기지 않음).
 set -euo pipefail
-APP_PW="$(cat /run/secrets/movi_app_password)"
-psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
-     -v app_pw="$APP_PW" <<'SQL'
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'SQL'
+\set app_pw `cat /run/secrets/movi_app_password`
 SET log_statement = 'none';
 CREATE ROLE movi_app LOGIN PASSWORD :'app_pw'
   NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
