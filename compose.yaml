@@ -1,0 +1,68 @@
+name: py-back-movi
+
+x-app: &app
+  build: .
+  image: py-back-movi:local
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+  networks:
+    - movi
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-movi}
+      POSTGRES_USER: ${POSTGRES_USER:-movi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD를 .env에 설정하세요}
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      # PostgreSQL 18 이미지는 /var/lib/postgresql 하위에 버전별 디렉터리를 사용
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    networks:
+      - movi
+    restart: unless-stopped
+
+  api:
+    <<: *app
+    ports:
+      - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  # Worker 처리 로직은 #4에서 구현한다.
+  # 그 전까지는 profile로 분리해 기본 `docker compose up`에서 실행되지 않는다.
+  worker:
+    <<: *app
+    command: ["python", "-m", "app.worker"]
+    profiles: ["worker"]
+    restart: "no"
+
+volumes:
+  postgres-data:
+
+networks:
+  movi:

@@ -1,0 +1,9 @@
+# 허용 목록 방식: 이미지 빌드에 필요한 파일만 포함
+*
+!app/
+!pyproject.toml
+!uv.lock
+!.python-version
+
+**/__pycache__/
+**/*.py[cod]
