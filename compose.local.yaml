@@ -1,0 +1,64 @@
+# 로컬·CI 전용 오버라이드 — 서버 DB 없이 임시 PostgreSQL을 함께 띄운다.
+#   docker compose -f compose.yaml -f compose.local.yaml up -d
+# 서버와 같은 initdb 스크립트(docker/postgres/initdb)로 계정·권한 구조(movi_app / movi_ingestion)를 재현한다.
+# 비밀번호는 scripts/init-local-secrets.sh 로 생성한 ./secrets/* (Git 제외)를 사용한다.
+name: py-back-movi-local
+
+services:
+  postgres:
+    image: postgres:18.7-bookworm   # 서버(movi-postgres)와 동일 버전
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_admin_password
+      POSTGRES_DB: movi
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8 --auth-host=scram-sha-256 --auth-local=peer"
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      TZ: Asia/Seoul
+    command: ["postgres", "-c", "password_encryption=scram-sha-256"]
+    secrets:
+      - postgres_admin_password
+      - movi_app_password
+      - movi_ingestion_password
+    volumes:
+      # PG18 이미지: PGDATA=/var/lib/postgresql/18/docker → 상위 /var/lib/postgresql 마운트
+      - local-postgres-data:/var/lib/postgresql
+      - ./docker/postgres/initdb:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:${LOCAL_DB_HOST_PORT:-5432}:5432"   # 로컬 디버깅용 (루프백 전용)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d movi -h 127.0.0.1 -p 5432"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    networks:
+      movi-backend:
+        aliases: [postgres]   # 앱의 MOVI_DB_HOST 기본값(postgres)과 동일
+
+  api:
+    ports: !override
+      - "127.0.0.1:${LOCAL_API_HOST_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  local-postgres-data:
+
+networks:
+  # 서버의 외부 네트워크 대신 이 프로젝트 전용 네트워크를 만든다
+  movi-backend: !override
+    name: py-back-movi-local_db
+
+secrets:
+  postgres_admin_password:
+    file: ./secrets/postgres_admin_password
+  movi_app_password:
+    file: ./secrets/movi_app_password
+  movi_ingestion_password: !override
+    file: ./secrets/movi_ingestion_password

@@ -1,0 +1,77 @@
+# MOVI Python Backend — 서버(MOVI VM) 실행용
+# 기존 PostgreSQL(movi, /opt/movi/compose)의 movi-postgres를 공유하며, 전용 계정 movi_ingestion으로 접속한다.
+# 로컬·CI에서 서버 DB 없이 실행하려면 compose.local.yaml을 함께 사용한다 (README 참고).
+name: py-back-movi
+
+x-app: &app
+  build: .
+  image: movi/py-back:0.1.0
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    # 접속 정보 (비밀번호 제외). 필요 시 .env의 MOVI_DB_*로 덮어쓴다.
+    MOVI_DB_HOST: ${MOVI_DB_HOST:-postgres}
+    MOVI_DB_PORT: ${MOVI_DB_PORT:-5432}
+    MOVI_DB_NAME: ${MOVI_DB_NAME:-movi}
+    MOVI_DB_USERNAME: ${MOVI_DB_USERNAME:-movi_ingestion}
+  # DB 비밀번호 — /run/secrets/movi_ingestion_password 로 마운트 (이미지·저장소·환경변수에 미포함)
+  secrets:
+    - movi_ingestion_password
+  networks:
+    - default
+    - movi-backend   # 기존 PostgreSQL Compose(movi)의 내부 네트워크. DB 포트는 호스트에 공개하지 않음
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  api:
+    <<: *app
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${API_HOST_PORT:-18000}:8000"   # 루프백 전용 바인딩 (외부 공개 금지)
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+      start_interval: 2s
+
+  # Worker 처리 로직은 #4에서 구현한다.
+  # 그 전까지는 profile로 분리해 기본 `docker compose up`에서 실행되지 않는다.
+  worker:
+    <<: *app
+    command: ["python", "-m", "app.worker"]
+    profiles: ["worker"]
+    restart: "no"
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+
+networks:
+  movi-backend:
+    external: true   # /opt/movi/compose 에서 생성·관리 (이 프로젝트에서 생성/삭제하지 않음)
+
+secrets:
+  # Postgres 원본(movi_ingestion_password)의 앱 전용 사본. 컨테이너 실행 사용자(10002)만 읽기 가능
+  #   sudo install -o 10002 -g 10002 -m 0400 /opt/movi/secrets/movi_ingestion_password /opt/movi/secrets/movi_ingestion_password_pyback
+  movi_ingestion_password:
+    file: /opt/movi/secrets/movi_ingestion_password_pyback
