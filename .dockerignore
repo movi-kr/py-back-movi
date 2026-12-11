@@ -1,6 +1,8 @@
 # 허용 목록 방식: 이미지 빌드에 필요한 파일만 포함
 *
 !app/
+!migrations/
+!alembic.ini
 !pyproject.toml
 !uv.lock
 !.python-version
