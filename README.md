@@ -13,6 +13,7 @@ MOVI 중고차 통합검색·AI 분석 플랫폼의 Python 백엔드입니다.
 | 언어 | Python 3.14 |
 | 웹 프레임워크 | FastAPI, Uvicorn |
 | 설정 | Pydantic v2, pydantic-settings |
+| DB | SQLAlchemy 2.x, psycopg 3, Alembic |
 | 패키지 관리 | uv |
 | 테스트 | pytest |
 | Lint / Format | Ruff |
@@ -125,6 +126,82 @@ docker compose -f compose.yaml -f compose.local.yaml down -v
 docker compose -f compose.yaml -f compose.local.yaml exec -u postgres postgres psql -d movi
 ```
 
+## DB 마이그레이션 (Alembic)
+
+- 대상은 `ingestion` 스키마뿐입니다. Alembic 버전 테이블(`alembic_version`)도 `ingestion`에 있습니다.
+- `ingestion` 스키마 자체는 DB 초기화 스크립트(`docker/postgres/initdb`)가 만듭니다. Alembic은 테이블만 관리합니다.
+- **API/Worker 기동 시 자동으로 실행하지 않습니다.** 아래 명령으로 따로 실행합니다.
+
+### 다른 스키마 보호: 무엇이 실제로 막는가
+
+| 장치 | 역할 | 한계 |
+| --- | --- | --- |
+| `migrations/env.py`의 `include_name` | autogenerate가 `ingestion` 외 스키마를 **비교하지 않게** 하는 필터 | 작성된 마이그레이션(`op.execute(...)` 등)이 다른 스키마를 바꾸는 것은 **막지 못함** |
+| **DB 권한** | `movi_ingestion`은 `ingestion`만 소유하고 `public`에는 접근 불가 → 다른 스키마 변경은 DB가 거부 | 이 계정으로 접속했을 때만 유효 (SUPERUSER는 권한 검사를 우회) |
+| 실행 계정 확인 (`app/db/guards.py`) | 마이그레이션 시작 전, 접속 계정이 `ingestion` **소유자**이고 **SUPERUSER가 아닌지** 확인해 아니면 거부 | – |
+
+실제 보호는 DB 권한이 담당하고, 실행 계정 확인은 그 권한이 적용되는 계정으로만 마이그레이션이 돌게 강제합니다.
+
+### 로컬 임시 DB
+
+```bash
+docker compose -f compose.yaml -f compose.local.yaml run --rm api alembic upgrade head
+docker compose -f compose.yaml -f compose.local.yaml run --rm api alembic current
+
+# 되돌리기·왕복 확인은 임시 DB에서만 (데이터 삭제됨)
+docker compose -f compose.yaml -f compose.local.yaml run --rm api alembic downgrade base
+docker compose -f compose.yaml -f compose.local.yaml run --rm api alembic upgrade head
+```
+
+### 서버 공유 DB 적용 절차
+
+Spring과 함께 쓰는 DB이므로 아래 순서를 지킵니다.
+
+```bash
+cd ~/py-back-movi
+git pull && docker compose build   # 0) 머지된 마이그레이션이 포함된 이미지로 갱신
+
+# 1) 실행 계정 확인: movi_ingestion 이어야 함 (아니면 4단계에서 거부됨)
+docker compose run --rm api python -c "from app.core.config import get_settings; print(get_settings().movi_db_username)"
+
+# 2) 적용될 SQL 미리 보기 (DB 변경 없음)
+docker compose run --rm api alembic upgrade head --sql
+
+# 3) ingestion 스키마 백업 (관리자 peer 접속, 비밀번호 불필요)
+mkdir -p ~/backups
+docker exec -u postgres movi-postgres pg_dump -d movi -n ingestion -Fc > ~/backups/ingestion-$(date +%Y%m%d-%H%M%S).dump
+
+# 4) 적용 및 확인
+docker compose run --rm api alembic upgrade head
+docker compose run --rm api alembic current
+curl -s http://127.0.0.1:18000/health/ready
+```
+
+**서버 롤백 원칙**
+
+- ⚠️ `alembic downgrade`는 테이블·컬럼을 삭제하므로 **데이터도 함께 삭제**됩니다. 특히 초기 리비전(`326aad875c0f`)을 되돌리면 `data_sources`, `collection_jobs`, `raw_listings` 3개 테이블이 데이터째 삭제됩니다.
+- 서버에서는 downgrade 대신 **문제를 고치는 새 마이그레이션을 추가**(forward fix)하는 것을 기본으로 합니다.
+- downgrade가 꼭 필요하면 3단계 백업이 있는지 확인한 뒤 실행하고, 필요 시 `pg_restore`로 복원합니다.
+
+### 명령 요약
+
+| 명령 | 설명 |
+| --- | --- |
+| `alembic upgrade head` | 최신 버전까지 적용 |
+| `alembic downgrade -1` | 한 단계 되돌리기 — ⚠️ **데이터 삭제**. 초기 리비전에서는 수집 테이블 3개 삭제. 서버에서는 백업 후에만 |
+| `alembic current` | 현재 적용 버전 |
+| `alembic revision --autogenerate -m "<설명>"` | 모델 변경으로 새 마이그레이션 초안 생성 (반드시 검토 후 커밋) |
+| `alembic check` | 모델과 DB가 다르면 실패 |
+| `alembic upgrade head --sql` | 실행할 SQL만 출력 (DB 접속·비밀번호 불필요) |
+
+### 테이블 (`ingestion` 스키마)
+
+| 테이블 | 설명 |
+| --- | --- |
+| `data_sources` | 수집 출처와 수집 권한 메타데이터 (`source_type`: `MOCK` / `OFFICIAL_API` / `LICENSED`, 권한 근거, 만료일, 원천 데이터 저장 허용 여부) |
+| `collection_jobs` | 수집 작업 (`PENDING` / `RUNNING` / `SUCCEEDED` / `FAILED`), 처리 건수, 오류 |
+| `raw_listings` | 출처별 수집 매물. `source_id + external_id` 유니크. 공통 필드는 컬럼, 원천 데이터(`raw_payload`, JSONB)는 저장이 허용된 출처만 |
+
 ## 환경변수
 
 | 이름 | 기본값 | 설명 |
@@ -136,7 +213,8 @@ docker compose -f compose.yaml -f compose.local.yaml exec -u postgres postgres p
 | `MOVI_DB_HOST` | `postgres` | DB 호스트 |
 | `MOVI_DB_PORT` | `5432` | DB 포트 |
 | `MOVI_DB_NAME` | `movi` | DB 이름 |
-| `MOVI_DB_USERNAME` | `movi_ingestion` | DB 계정 (비밀번호는 Compose secret) |
+| `MOVI_DB_USERNAME` | `movi_ingestion` | DB 계정 |
+| `MOVI_DB_PASSWORD_FILE` | `/run/secrets/movi_ingestion_password` | DB 비밀번호 파일 경로 (Compose secret). 파일이 없으면 DB 미구성으로 기동 (`/health/ready` 503) |
 | `API_HOST_PORT` | `18000` | 서버 실행 시 API 호스트 포트 |
 | `LOCAL_API_HOST_PORT` | `8000` | 로컬 실행 시 API 호스트 포트 |
 | `LOCAL_DB_HOST_PORT` | `5432` | 로컬 실행 시 PostgreSQL 호스트 포트 |
@@ -151,6 +229,20 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
+DB 통합 테스트(`tests/integration`)는 `MOVI_DB_TEST=1`일 때만 실행되며, 이때 DB에 접속하지 못하면 건너뛰지 않고 실패합니다.
+
+테스트는 시작 시 `alembic upgrade head`를 실행하므로 **임시 테스트 DB에서만** 동작하도록 막혀 있습니다.
+마이그레이션 전에 대상 DB의 `cluster_name`이 `py-back-movi-test`인지 확인하고, 아니면 즉시 실패합니다.
+이 값은 `compose.local.yaml`의 테스트용 PostgreSQL에만 설정되어 있어, `MOVI_DB_*`가 공유 DB를 가리켜도 테스트가 공유 DB를 바꾸지 않습니다.
+
+```bash
+docker compose -f compose.yaml -f compose.local.yaml up -d postgres
+
+MOVI_DB_TEST=1 MOVI_DB_HOST=127.0.0.1 \
+MOVI_DB_PASSWORD_FILE=./secrets/movi_ingestion_password \
+uv run pytest
+```
+
 ## 프로젝트 구조
 
 ```
@@ -158,11 +250,17 @@ app/
 ├── main.py          # FastAPI 엔트리포인트
 ├── worker.py        # Worker 엔트리포인트 (placeholder, #4에서 구현)
 ├── api/
-│   └── health.py    # GET /health/live
-└── core/
-    ├── config.py    # 환경변수 설정 (pydantic-settings)
-    └── logging.py   # 기본 로깅 설정
-tests/               # pytest 테스트
+│   └── health.py    # GET /health/live, /health/ready
+├── core/
+│   ├── config.py    # 환경변수 설정 (pydantic-settings, DB 비밀번호 파일)
+│   └── logging.py   # 기본 로깅 설정
+└── db/
+    ├── base.py      # DeclarativeBase (ingestion 스키마 고정)
+    ├── engine.py    # 엔진·연결 풀·세션
+    └── models.py    # data_sources / collection_jobs / raw_listings
+migrations/          # Alembic (env.py, versions/)
+alembic.ini
+tests/               # pytest 테스트 (integration/: DB 통합 테스트)
 docker/postgres/initdb/  # DB 계정·스키마·권한 (서버 initdb와 동일)
 scripts/init-local-secrets.sh  # 로컬 DB 비밀번호 파일 생성
 Dockerfile           # api / worker 공용 이미지 (multi-stage, uid 10002)
@@ -175,3 +273,4 @@ compose.local.yaml   # 로컬·CI 오버라이드 (임시 PostgreSQL)
 | 메서드 | 경로 | 설명 |
 | --- | --- | --- |
 | `GET` | `/health/live` | 프로세스 생존 확인 (항상 `200 {"status":"ok"}`) |
+| `GET` | `/health/ready` | DB 연결 확인 (`SELECT 1`). 성공 `200 {"status":"ok"}`, 실패·미구성 `503 {"status":"unavailable"}` |

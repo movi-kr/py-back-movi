@@ -14,7 +14,14 @@ services:
       POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C.UTF-8 --auth-host=scram-sha-256 --auth-local=peer"
       POSTGRES_HOST_AUTH_METHOD: scram-sha-256
       TZ: Asia/Seoul
-    command: ["postgres", "-c", "password_encryption=scram-sha-256"]
+    command:
+      - postgres
+      - -c
+      - password_encryption=scram-sha-256
+      # 테스트 DB 표시: 통합 테스트는 이 값이 있는 DB에서만 마이그레이션을 실행한다 (공유 DB 보호)
+      - -c
+      - cluster_name=py-back-movi-test
+    mem_limit: 256m   # 서버에 스왑이 없으므로 다른 서비스와 같이 상한을 둔다
     secrets:
       - postgres_admin_password
       - movi_app_password

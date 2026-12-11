@@ -31,6 +31,9 @@ WORKDIR /app
 
 COPY --from=builder /app/.venv /app/.venv
 COPY app ./app
+# 마이그레이션은 기동 시 자동 실행하지 않는다. 별도 명령: alembic upgrade head
+COPY alembic.ini ./
+COPY migrations ./migrations
 
 USER 10002:10002
 
