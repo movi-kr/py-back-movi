@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.config import Settings
 from app.db.base import SCHEMA
+from app.db.guards import verify_migration_role
 from app.db.models import DataSource, RawListing
 from app.main import create_app
 
@@ -63,9 +64,13 @@ def test_source_and_external_id_are_unique(connection: Connection) -> None:
         connection.execute(insert(RawListing).values(**listing))
 
 
-def test_health_ready_returns_200(db_settings: Settings) -> None:
-    with TestClient(create_app(db_settings)) as client:
+def test_health_ready_returns_200(verified_test_db: Settings) -> None:
+    with TestClient(create_app(verified_test_db)) as client:
         response = client.get("/health/ready")
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_migration_role_guard_accepts_schema_owner(connection: Connection) -> None:
+    verify_migration_role(connection, SCHEMA)  # movi_ingestion은 ingestion 소유자, 비SUPERUSER

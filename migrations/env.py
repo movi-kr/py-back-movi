@@ -1,18 +1,22 @@
 """Alembic 실행 환경.
 
-- 대상은 ingestion 스키마뿐이다. 다른 스키마(Spring 소유 public 등)는 비교·변경 대상에서 제외한다.
+- 대상은 ingestion 스키마뿐이다. include_name은 autogenerate가 다른 스키마(Spring 소유 public 등)를
+  비교하지 않게 하는 필터일 뿐, 작성된 마이그레이션이 다른 스키마를 바꾸는 것은 막지 못한다.
+  실제 보호는 DB 권한이 담당하므로, 실행 전에 접속 계정이 ingestion 소유자이고
+  SUPERUSER가 아닌지 확인한다 (app/db/guards.py).
 - 버전 테이블(alembic_version)도 ingestion 스키마에 둔다.
 - ingestion 스키마 자체는 DB 초기화 스크립트(initdb)가 movi_ingestion 소유로 만든다.
 """
 
 from alembic import context
-from sqlalchemy import Connection, create_engine, pool, text
+from sqlalchemy import create_engine, pool
 
 from app.core.config import Settings, get_settings
 from app.core.logging import setup_logging
 from app.db import models  # noqa: F401  (메타데이터에 모델 등록)
 from app.db.base import SCHEMA, Base
 from app.db.engine import build_db_url
+from app.db.guards import verify_migration_role
 
 config = context.config
 # 테스트 등에서 config.attributes["settings"]로 설정을 주입할 수 있다.
@@ -37,17 +41,6 @@ def _configure(**kwargs: object) -> None:
         compare_type=True,
         **kwargs,
     )
-
-
-def _check_schema(connection: Connection) -> None:
-    exists = connection.execute(
-        text("SELECT 1 FROM pg_namespace WHERE nspname = :s"), {"s": SCHEMA}
-    ).scalar()
-    if not exists:
-        raise RuntimeError(
-            f"'{SCHEMA}' 스키마가 없습니다. DB 초기화 스크립트(docker/postgres/initdb)로 "
-            "계정·스키마를 먼저 만들어야 합니다."
-        )
 
 
 def run_migrations_offline() -> None:
@@ -79,7 +72,7 @@ def run_migrations_online() -> None:
         _configure(connection=connection)
         # 확인 쿼리도 Alembic 트랜잭션 안에서 실행해야 마이그레이션이 커밋된다
         with context.begin_transaction():
-            _check_schema(connection)
+            verify_migration_role(connection, SCHEMA)
             context.run_migrations()
     engine.dispose()
 

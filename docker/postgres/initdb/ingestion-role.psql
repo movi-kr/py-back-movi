@@ -15,6 +15,13 @@
 
 SET log_statement = 'none';
 
+-- 파일을 읽지 못하면 \set 결과가 빈 값이 되어 비밀번호 없는 계정이 조용히 만들어지므로 즉시 실패시킨다
+SELECT length(:'ing_pw') > 0 AS ing_pw_ok \gset
+\if :ing_pw_ok
+\else
+  DO $$ BEGIN RAISE EXCEPTION 'movi_ingestion 비밀번호를 읽지 못했습니다 (ing_pw_file 확인)'; END $$;
+\endif
+
 SELECT NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'movi_ingestion') AS need_role \gset
 \if :need_role
 CREATE ROLE movi_ingestion LOGIN PASSWORD :'ing_pw'
