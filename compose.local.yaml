@@ -1,6 +1,7 @@
 # 로컬·CI 전용 오버라이드 — 서버 DB 없이 임시 PostgreSQL을 함께 띄운다.
 #   docker compose -f compose.yaml -f compose.local.yaml up -d
-# 서버와 같은 initdb 스크립트(docker/postgres/initdb)로 계정·권한 구조(movi_app / movi_ingestion)를 재현한다.
+# 서버와 같은 initdb 스크립트(docker/postgres/initdb)로 계정·스키마 구조(movi_app / movi_ingestion /
+# movi_owner, ingestion·market 스키마)를 재현한다. 테이블은 main-back-movi Flyway가 만든다.
 # 비밀번호는 scripts/init-local-secrets.sh 로 생성한 ./secrets/* (Git 제외)를 사용한다.
 name: py-back-movi-local
 
@@ -18,7 +19,7 @@ services:
       - postgres
       - -c
       - password_encryption=scram-sha-256
-      # 테스트 DB 표시: 통합 테스트는 이 값이 있는 DB에서만 마이그레이션을 실행한다 (공유 DB 보호)
+      # 로컬 DB 표시 (서버 공유 DB와 구분)
       - -c
       - cluster_name=py-back-movi-test
     mem_limit: 256m   # 서버에 스왑이 없으므로 다른 서비스와 같이 상한을 둔다
@@ -26,6 +27,7 @@ services:
       - postgres_admin_password
       - movi_app_password
       - movi_ingestion_password
+      - movi_owner_password
     volumes:
       # PG18 이미지: PGDATA=/var/lib/postgresql/18/docker → 상위 /var/lib/postgresql 마운트
       - local-postgres-data:/var/lib/postgresql
@@ -69,3 +71,5 @@ secrets:
     file: ./secrets/movi_app_password
   movi_ingestion_password: !override
     file: ./secrets/movi_ingestion_password
+  movi_owner_password:
+    file: ./secrets/movi_owner_password

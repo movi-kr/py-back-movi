@@ -15,6 +15,7 @@ x-app: &app
     MOVI_DB_PORT: ${MOVI_DB_PORT:-5432}
     MOVI_DB_NAME: ${MOVI_DB_NAME:-movi}
     MOVI_DB_USERNAME: ${MOVI_DB_USERNAME:-movi_ingestion}
+    TZ: Asia/Seoul
   # DB 비밀번호 — /run/secrets/movi_ingestion_password 로 마운트 (이미지·저장소·환경변수에 미포함)
   secrets:
     - movi_ingestion_password
@@ -55,16 +56,18 @@ services:
       start_period: 20s
       start_interval: 2s
 
-  # Worker 처리 로직은 #4에서 구현한다.
-  # 그 전까지는 profile로 분리해 기본 `docker compose up`에서 실행되지 않는다.
+  # 수집기(KB차차차 등) 실행용. 상주 실행·스케줄은 아직 없다 (D05 범위 밖).
+  # profile로 분리해 기본 `docker compose up`에서 실행되지 않으며, 수동으로 한 번씩 실행한다.
+  #   docker compose run --rm worker python -m app.crawler run --site kbchachacha --max-pages 2 --max-details 20
+  # 실행 제한값은 D05 명세(384m, CPU 1, PID 128, /tmp 64MB)를 따른다.
   worker:
     <<: *app
     command: ["python", "-m", "app.worker"]
     profiles: ["worker"]
     restart: "no"
-    mem_limit: 512m
+    mem_limit: 384m
     cpus: 1.0
-    pids_limit: 256
+    pids_limit: 128
 
 networks:
   movi-backend:

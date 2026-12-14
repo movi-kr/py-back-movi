@@ -13,7 +13,8 @@ MOVI 중고차 통합검색·AI 분석 플랫폼의 Python 백엔드입니다.
 | 언어 | Python 3.14 |
 | 웹 프레임워크 | FastAPI, Uvicorn |
 | 설정 | Pydantic v2, pydantic-settings |
-| DB | SQLAlchemy 2.x, psycopg 3, Alembic |
+| DB | SQLAlchemy 2.x (Core), psycopg 3. 테이블은 main-back Flyway가 관리 |
+| 수집 | httpx2, selectolax |
 | 패키지 관리 | uv |
 | 테스트 | pytest |
 | Lint / Format | Ruff |
@@ -52,20 +53,23 @@ API 문서: http://127.0.0.1:8000/docs
 
 PostgreSQL은 MOVI 서버의 기존 `movi-postgres`(Compose 프로젝트 `movi`, `/opt/movi/compose`)를 Spring Boot와 **공유**하고, 계정과 스키마는 분리합니다.
 
-| 계정 | 사용처 | `public` (Spring 소유) | `ingestion` (Python 소유) |
-| --- | --- | --- | --- |
-| `movi_app` | Spring Boot | 소유 (테이블 생성·변경·CRUD) | 읽기 전용 (이후 생성 테이블 포함) |
-| `movi_ingestion` | FastAPI / Worker / Alembic | 접근 불가 | 소유 (테이블 생성·변경·CRUD), 기본 `search_path` |
-| `postgres` | 관리자 | 앱에서 사용하지 않음 | |
+| 계정 | 사용처 | `market` (앱 조회용) | `ingestion` (수집 과정용) | `public` |
+| --- | --- | --- | --- | --- |
+| `movi_owner` | main-back Flyway만 | 소유 (테이블 생성·변경) | 소유 (테이블 생성·변경) | USAGE |
+| `movi_ingestion` | 이 저장소 (API, 수집기) | SELECT·INSERT·UPDATE, `listing_option`·`listing_photo`·`inspection_panel` DELETE | SELECT·INSERT·UPDATE, `listing_raw` DELETE. 기본 `search_path` | 접근 불가 |
+| `movi_app` | main-back (Spring) | SELECT | `crawl_recheck` INSERT만 | USAGE |
+| `postgres` | 관리자 | 앱에서 사용하지 않음 | | |
 
-- 계정·스키마·권한은 `docker/postgres/initdb/`의 스크립트로 생성합니다. 서버 `/opt/movi/config/postgres/initdb/`와 **같은 내용**을 유지합니다.
-- `ingestion-role.psql`은 멱등이라 이미 초기화된 DB에도 다시 실행할 수 있습니다.
+- **테이블은 main-back-movi의 Flyway 한 곳에서만 만들고 바꿉니다** (`src/main/resources/db/migration`). 이 저장소에는 마이그레이션이 없고, `app/db/tables.py`는 그 테이블을 읽고 쓰기 위한 매핑입니다. 컬럼을 바꿀 때는 main-back 마이그레이션을 먼저 바꾸고 `tables.py`를 맞춥니다.
+- 테이블 권한은 Flyway `V3__grants.sql`이 부여합니다. 새 테이블을 추가하는 마이그레이션은 권한도 함께 부여해야 합니다.
+- 계정과 스키마는 `docker/postgres/initdb/`의 스크립트로 만듭니다(10: `movi_app`, 20: `movi_ingestion`, 30: `movi_owner`와 두 스키마). 서버 `/opt/movi/config/postgres/initdb/`와 **같은 내용**을 유지합니다.
+- `*.psql`은 멱등이라 이미 초기화된 DB에도 다시 실행할 수 있습니다.
 - 비밀번호는 저장소·이미지·환경변수·로그에 남기지 않습니다. Compose secret → `/run/secrets/movi_ingestion_password`로 주입합니다.
 
 ## Docker Compose로 실행하기
 
 `api`와 `worker`는 같은 이미지(`movi/py-back:0.1.0`, non-root uid `10002`)를 사용하며 실행 명령만 다릅니다.
-Worker는 `worker` profile로 분리되어 있어 기본 `up`에서는 실행되지 않습니다 (처리 로직은 #4에서 구현).
+Worker는 `worker` profile로 분리되어 있어 기본 `up`에서는 실행되지 않습니다. 수집기는 `worker` 서비스로 한 번씩 수동 실행합니다 (아래 "수집기").
 
 ### 서버 (MOVI VM) — 공유 DB 사용
 
@@ -92,13 +96,22 @@ docker compose up -d api
 docker compose ps
 curl http://127.0.0.1:18000/health/live
 
-# Worker (profile)
-docker compose --profile worker run --rm worker
+# 수집기 수동 실행 (profile worker)
+docker compose --profile worker run --rm --name movi-crawler worker \
+  python -m app.crawler run --site kbchachacha --max-pages 2 --max-details 20
 ```
 
 ### 로컬 · CI — 임시 PostgreSQL 포함
 
 서버 DB 없이 실행합니다. `compose.local.yaml`이 서버와 같은 버전(`postgres:18.7-bookworm`)·같은 initdb 스크립트로 PostgreSQL을 띄웁니다.
+initdb는 계정과 스키마까지만 만듭니다. 테이블이 필요하면 main-back-movi의 Flyway SQL을 `movi_owner`로 적용합니다.
+
+```bash
+for f in ../main-back-movi/src/main/resources/db/migration/V*.sql; do
+  docker compose -f compose.yaml -f compose.local.yaml exec -T -u postgres postgres \
+    psql -v ON_ERROR_STOP=1 -d movi -U movi_owner < "$f"
+done
+```
 
 ```bash
 cp .env.example .env
@@ -126,81 +139,50 @@ docker compose -f compose.yaml -f compose.local.yaml down -v
 docker compose -f compose.yaml -f compose.local.yaml exec -u postgres postgres psql -d movi
 ```
 
-## DB 마이그레이션 (Alembic)
+## 수집기
 
-- 대상은 `ingestion` 스키마뿐입니다. Alembic 버전 테이블(`alembic_version`)도 `ingestion`에 있습니다.
-- `ingestion` 스키마 자체는 DB 초기화 스크립트(`docker/postgres/initdb`)가 만듭니다. Alembic은 테이블만 관리합니다.
-- **API/Worker 기동 시 자동으로 실행하지 않습니다.** 아래 명령으로 따로 실행합니다.
+`python -m app.crawler run --site <사이트> [--max-pages N] [--max-details N]`
 
-### 다른 스키마 보호: 무엇이 실제로 막는가
-
-| 장치 | 역할 | 한계 |
+| 옵션 | 기본값 | 설명 |
 | --- | --- | --- |
-| `migrations/env.py`의 `include_name` | autogenerate가 `ingestion` 외 스키마를 **비교하지 않게** 하는 필터 | 작성된 마이그레이션(`op.execute(...)` 등)이 다른 스키마를 바꾸는 것은 **막지 못함** |
-| **DB 권한** | `movi_ingestion`은 `ingestion`만 소유하고 `public`에는 접근 불가 → 다른 스키마 변경은 DB가 거부 | 이 계정으로 접속했을 때만 유효 (SUPERUSER는 권한 검사를 우회) |
-| 실행 계정 확인 (`app/db/guards.py`) | 마이그레이션 시작 전, 접속 계정이 `ingestion` **소유자**이고 **SUPERUSER가 아닌지** 확인해 아니면 거부 | – |
+| `--site` | (필수) | `kbchachacha` |
+| `--max-pages` | 없음 (목록 끝까지) | 목록 최대 페이지. 지정하면 `partial` 실행이며 판매 종료를 판정하지 않음 |
+| `--max-details` | 3000 | 상세 최대 건수 |
 
-실제 보호는 DB 권한이 담당하고, 실행 계정 확인은 그 권한이 적용되는 계정으로만 마이그레이션이 돌게 강제합니다.
+종료 코드는 `0`(success·partial), `1`(failed), `2`(DB 미구성)입니다. 로그는 stdout에 JSON 한 줄씩 남기며, 비밀번호·쿠키·요청 헤더는 출력하지 않습니다.
 
-### 로컬 임시 DB
+### 처리 순서
 
-```bash
-docker compose -f compose.yaml -f compose.local.yaml run --rm api alembic upgrade head
-docker compose -f compose.yaml -f compose.local.yaml run --rm api alembic current
+1. `ingestion.crawl_run`에 `running` 행을 만든다.
+2. 목록: 페이지마다 카드를 파싱해 `market.listing`에 upsert하고, 카드 HTML은 `ingestion.listing_raw`(`LIST`)에 저장. 새 매물 키가 없는 페이지가 나오면 목록 끝.
+3. 상세 대상: `detail_fetched_at`이 없거나 가격이 바뀐 매물을 오래된 순으로 `--max-details`만큼.
+4. 상세: 옵션·사진·차량 상태를 하위 테이블에 통째로 교체, 상세 HTML은 `listing_raw`(`DETAIL`).
+5. 판매 종료: 목록을 끝까지 돈 `success` 실행에서만. 연속 2회 안 보이면 `SOLD`, 다시 보이면 `ON_SALE`.
+6. `crawl_run`에 건수와 상태(`success` / `partial` / `failed`)를 기록.
 
-# 되돌리기·왕복 확인은 임시 DB에서만 (데이터 삭제됨)
-docker compose -f compose.yaml -f compose.local.yaml run --rm api alembic downgrade base
-docker compose -f compose.yaml -f compose.local.yaml run --rm api alembic upgrade head
-```
+### 요청 규칙 (KB차차차)
 
-### 서버 공유 DB 적용 절차
-
-Spring과 함께 쓰는 DB이므로 아래 순서를 지킵니다.
-
-```bash
-cd ~/py-back-movi
-git pull && docker compose build   # 0) 머지된 마이그레이션이 포함된 이미지로 갱신
-
-# 1) 실행 계정 확인: movi_ingestion 이어야 함 (아니면 4단계에서 거부됨)
-docker compose run --rm api python -c "from app.core.config import get_settings; print(get_settings().movi_db_username)"
-
-# 2) 적용될 SQL 미리 보기 (DB 변경 없음)
-docker compose run --rm api alembic upgrade head --sql
-
-# 3) ingestion 스키마 백업 (관리자 peer 접속, 비밀번호 불필요)
-mkdir -p ~/backups
-docker exec -u postgres movi-postgres pg_dump -d movi -n ingestion -Fc > ~/backups/ingestion-$(date +%Y%m%d-%H%M%S).dump
-
-# 4) 적용 및 확인
-docker compose run --rm api alembic upgrade head
-docker compose run --rm api alembic current
-curl -s http://127.0.0.1:18000/health/ready
-```
-
-**서버 롤백 원칙**
-
-- ⚠️ `alembic downgrade`는 테이블·컬럼을 삭제하므로 **데이터도 함께 삭제**됩니다. 특히 초기 리비전(`326aad875c0f`)을 되돌리면 `data_sources`, `collection_jobs`, `raw_listings` 3개 테이블이 데이터째 삭제됩니다.
-- 서버에서는 downgrade 대신 **문제를 고치는 새 마이그레이션을 추가**(forward fix)하는 것을 기본으로 합니다.
-- downgrade가 꼭 필요하면 3단계 백업이 있는지 확인한 뒤 실행하고, 필요 시 `pg_restore`로 복원합니다.
-
-### 명령 요약
-
-| 명령 | 설명 |
+| 항목 | 규칙 |
 | --- | --- |
-| `alembic upgrade head` | 최신 버전까지 적용 |
-| `alembic downgrade -1` | 한 단계 되돌리기 — ⚠️ **데이터 삭제**. 초기 리비전에서는 수집 테이블 3개 삭제. 서버에서는 백업 후에만 |
-| `alembic current` | 현재 적용 버전 |
-| `alembic revision --autogenerate -m "<설명>"` | 모델 변경으로 새 마이그레이션 초안 생성 (반드시 검토 후 커밋) |
-| `alembic check` | 모델과 DB가 다르면 실패 |
-| `alembic upgrade head --sql` | 실행할 SQL만 출력 (DB 접속·비밀번호 불필요) |
+| 요청 경로 | 목록 `/public/search/list.empty?page=N`, 상세 `/public/car/detail.kbc?carSeq=N`만. robots.txt 금지 경로는 요청하지 않음 |
+| 간격 | 1.5~3초 무작위, 동시 요청 1개 |
+| 403·429·캡차 | 즉시 중단(`failed`), 우회하지 않음. 로그에 감지한 표시어와 페이지 제목을 남김 |
+| 5xx·시간 초과 | 30초, 2분, 5분 간격으로 최대 3번 재시도 |
+| 구조 변경 | 매물 키·차명·가격이 비거나 목록 건수가 직전 성공 실행보다 50% 넘게 줄면 `failed` |
+| 요청 상한 | `--max-pages`를 주면 `max-pages + max-details`회를 넘는 요청은 보내지 않음 (재시도 포함) |
 
-### 테이블 (`ingestion` 스키마)
+### 값 변환과 원본 저장
 
-| 테이블 | 설명 |
-| --- | --- |
-| `data_sources` | 수집 출처와 수집 권한 메타데이터 (`source_type`: `MOCK` / `OFFICIAL_API` / `LICENSED`, 권한 근거, 만료일, 원천 데이터 저장 허용 여부) |
-| `collection_jobs` | 수집 작업 (`PENDING` / `RUNNING` / `SUCCEEDED` / `FAILED`), 처리 건수, 오류 |
-| `raw_listings` | 출처별 수집 매물. `source_id + external_id` 유니크. 공통 필드는 컬럼, 원천 데이터(`raw_payload`, JSONB)는 저장이 허용된 출처만 |
+- 가격은 현금 판매가만(`만원 × 10,000`). 리스·승계·렌트 등 현금가가 분명하지 않거나 숫자가 아니면 `NULL` (0 금지).
+- 연식은 연형(예: `22년형`)을 우선, 없으면 최초 등록 연도. 제조사는 상세 JSON-LD `brand`, 모델·트림은 차명에서 나눔(`app/crawler/normalize.py`의 `split_model`).
+- 변속기·색상은 상세 HTML에 없어 `NULL` (제원정보 팝업은 요청하지 않음).
+- 옵션은 `market.option_alias`(source=`kbchachacha`)로 매핑하고, 없는 이름은 `ingestion.unmapped_option`에 쌓는다.
+- 사진은 URL만 저장한다.
+- **딜러 이름·전화번호·주소는 어느 테이블에도 저장하지 않는다.** `listing_raw`에 넣는 HTML은 `app/crawler/sanitize.py`로 스크립트, 판매자 영역, 전화번호 형태, 번호판 뒤 4자리를 지운 것이다.
+
+### 새 사이트 추가
+
+`app/crawler/base.py`의 `SiteCrawler`(`fetch_list`, `fetch_detail`)를 구현하고 `app/crawler/__main__.py`의 `SITES`에 등록한다.
 
 ## 환경변수
 
@@ -229,39 +211,36 @@ uv run ruff check .
 uv run ruff format --check .
 ```
 
-DB 통합 테스트(`tests/integration`)는 `MOVI_DB_TEST=1`일 때만 실행되며, 이때 DB에 접속하지 못하면 건너뛰지 않고 실패합니다.
+수집기 테스트(`tests/crawler`)는 `tests/fixtures/kbchachacha/`에 저장한 HTML(딜러 정보 제거본)로 네트워크 없이 실행합니다.
 
-테스트는 시작 시 `alembic upgrade head`를 실행하므로 **임시 테스트 DB에서만** 동작하도록 막혀 있습니다.
-마이그레이션 전에 대상 DB의 `cluster_name`이 `py-back-movi-test`인지 확인하고, 아니면 즉시 실패합니다.
-이 값은 `compose.local.yaml`의 테스트용 PostgreSQL에만 설정되어 있어, `MOVI_DB_*`가 공유 DB를 가리켜도 테스트가 공유 DB를 바꾸지 않습니다.
-
-```bash
-docker compose -f compose.yaml -f compose.local.yaml up -d postgres
-
-MOVI_DB_TEST=1 MOVI_DB_HOST=127.0.0.1 \
-MOVI_DB_PASSWORD_FILE=./secrets/movi_ingestion_password \
-uv run pytest
-```
+`tests/integration/test_replay.py`는 같은 HTML로 수집을 두 번 재생해 중복이 생기지 않는지 확인합니다. `MOVI_DB_TEST_URL`이 있을 때만 실행되며, initdb와 main-back Flyway를 적용한 **빈 임시 DB**에서만 실행합니다(비어 있지 않으면 실패).
 
 ## 프로젝트 구조
 
 ```
 app/
 ├── main.py          # FastAPI 엔트리포인트
-├── worker.py        # Worker 엔트리포인트 (placeholder, #4에서 구현)
+├── worker.py        # Worker 엔트리포인트 (placeholder, #4)
 ├── api/
 │   └── health.py    # GET /health/live, /health/ready
 ├── core/
 │   ├── config.py    # 환경변수 설정 (pydantic-settings, DB 비밀번호 파일)
-│   └── logging.py   # 기본 로깅 설정
+│   └── logging.py   # 기본 로깅, JSON 로깅
+├── crawler/
+│   ├── __main__.py  # 수동 실행 CLI
+│   ├── base.py      # 사이트별 수집기 인터페이스·데이터 구조
+│   ├── http.py      # 요청 규칙 (간격, 재시도, 차단 감지, 요청 상한)
+│   ├── kbchachacha.py  # KB차차차 목록·상세 파서와 수집기
+│   ├── normalize.py # 값 변환 규칙
+│   ├── sanitize.py  # 원본 HTML에서 판매자 정보 제거
+│   ├── store.py     # DB 반영 (upsert, 하위 항목 교체, 판매 종료)
+│   └── runner.py    # 실행 1회 처리 순서
 └── db/
-    ├── base.py      # DeclarativeBase (ingestion 스키마 고정)
     ├── engine.py    # 엔진·연결 풀·세션
-    └── models.py    # data_sources / collection_jobs / raw_listings
-migrations/          # Alembic (env.py, versions/)
-alembic.ini
-tests/               # pytest 테스트 (integration/: DB 통합 테스트)
-docker/postgres/initdb/  # DB 계정·스키마·권한 (서버 initdb와 동일)
+    └── tables.py    # market·ingestion 테이블 매핑 (Flyway가 만든 테이블)
+tests/               # pytest (crawler/: 파서·규칙, integration/: 임시 DB 재생)
+tests/fixtures/kbchachacha/  # 저장한 HTML (딜러 정보 제거)
+docker/postgres/initdb/  # DB 계정·스키마 (서버 initdb와 동일)
 scripts/init-local-secrets.sh  # 로컬 DB 비밀번호 파일 생성
 Dockerfile           # api / worker 공용 이미지 (multi-stage, uid 10002)
 compose.yaml         # 서버 실행 (공유 DB, movi-backend)

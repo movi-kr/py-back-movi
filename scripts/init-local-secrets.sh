@@ -11,7 +11,7 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/secrets"
 mkdir -p "$DIR"
 chmod 700 "$DIR"
 
-for name in postgres_admin_password movi_app_password movi_ingestion_password; do
+for name in postgres_admin_password movi_app_password movi_ingestion_password movi_owner_password; do
   f="$DIR/$name"
   if [[ -s "$f" ]]; then
     echo "유지: secrets/$name"
