@@ -16,7 +16,7 @@ CREATE ROLE movi_app LOGIN PASSWORD :'app_pw'
   NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
 REVOKE ALL ON DATABASE movi FROM PUBLIC;
 GRANT CONNECT, TEMPORARY ON DATABASE movi TO movi_app;
--- public 스키마는 Spring(movi_app) 전용: 다른 계정의 기본 USAGE 제거, movi_app에 테이블 생성 권한 부여
+-- public 스키마: 다른 계정의 기본 USAGE 제거. 테이블은 Flyway(movi_owner)가 market·ingestion에 만들므로 movi_app은 USAGE만
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
-GRANT USAGE, CREATE ON SCHEMA public TO movi_app;
+GRANT USAGE ON SCHEMA public TO movi_app;
 SQL

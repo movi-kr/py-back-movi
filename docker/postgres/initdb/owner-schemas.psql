@@ -1,0 +1,38 @@
+-- Flyway 전용 계정 movi_owner와 ingestion·market 스키마 (멱등: 여러 번 실행해도 안전)
+-- 서버에서는 2026-12-15 D05 작업 1로 같은 구성을 적용했다 (/opt/movi/config/postgres/manual/).
+-- 실행: psql -f owner-schemas.psql
+--   비밀번호는 secret 파일에서 psql이 직접 읽는다 (기본 /run/secrets/movi_owner_password).
+--   다른 경로는 -v owner_pw_file=<경로>로 지정한다. 비밀번호 값 자체를 -v로 넘기지 않는다.
+-- 테이블과 테이블 권한은 main-back-movi Flyway(V1~V3)가 만든다. 이 파일은 스키마까지만 만든다.
+\if :{?owner_pw}
+\else
+  \if :{?owner_pw_file}
+  \else
+    \set owner_pw_file /run/secrets/movi_owner_password
+  \endif
+  \set owner_pw `cat :'owner_pw_file'`
+\endif
+
+SET log_statement = 'none';
+
+SELECT length(:'owner_pw') > 0 AS owner_pw_ok \gset
+\if :owner_pw_ok
+\else
+  DO $$ BEGIN RAISE EXCEPTION 'movi_owner 비밀번호를 읽지 못했습니다 (owner_pw_file 확인)'; END $$;
+\endif
+
+SELECT NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'movi_owner') AS need_owner \gset
+\if :need_owner
+CREATE ROLE movi_owner LOGIN PASSWORD :'owner_pw'
+  NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+\endif
+GRANT CONNECT ON DATABASE movi TO movi_owner;
+GRANT USAGE ON SCHEMA public TO movi_owner;
+
+-- ingestion: 수집 과정용, market: 앱 조회용. 둘 다 movi_owner 소유 (테이블 생성·변경은 Flyway만)
+CREATE SCHEMA IF NOT EXISTS ingestion AUTHORIZATION movi_owner;
+ALTER SCHEMA ingestion OWNER TO movi_owner;
+CREATE SCHEMA IF NOT EXISTS market AUTHORIZATION movi_owner;
+ALTER SCHEMA market OWNER TO movi_owner;
+REVOKE ALL ON SCHEMA ingestion, market FROM PUBLIC;
+REVOKE CREATE ON SCHEMA ingestion, market FROM movi_ingestion, movi_app;

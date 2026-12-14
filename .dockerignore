@@ -1,11 +1,14 @@
 # 허용 목록 방식: 이미지 빌드에 필요한 파일만 포함
 *
 !app/
-!migrations/
-!alembic.ini
 !pyproject.toml
 !uv.lock
 !.python-version
 
 **/__pycache__/
 **/*.py[cod]
+
+# 비밀값은 허용 목록에 없어 이미 제외되지만, 실수로 허용 목록이 바뀌어도 포함되지 않도록 명시
+secrets/
+.env
+.env.*

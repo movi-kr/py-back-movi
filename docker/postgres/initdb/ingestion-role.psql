@@ -1,4 +1,6 @@
--- Python(py-back-movi) 전용 계정 및 ingestion 스키마 (멱등: 여러 번 실행해도 안전)
+-- Python(py-back-movi) 전용 계정 movi_ingestion (멱등: 여러 번 실행해도 안전)
+-- 테이블을 만들지 않는 데이터 쓰기 전용 계정이다. 스키마(ingestion, market)는 movi_owner 소유이며
+-- (owner-schemas.psql), 테이블 권한은 main-back-movi Flyway V3__grants.sql이 부여한다.
 -- 실행: psql -f ingestion-role.psql
 --   비밀번호는 secret 파일에서 psql이 직접 읽는다 (기본 /run/secrets/movi_ingestion_password).
 --   다른 경로는 -v ing_pw_file=<경로>로 지정한다. 비밀번호 값 자체를 -v로 넘기지 않는다.
@@ -30,14 +32,4 @@ CREATE ROLE movi_ingestion LOGIN PASSWORD :'ing_pw'
 
 GRANT CONNECT, TEMPORARY ON DATABASE movi TO movi_ingestion;
 
--- ingestion 스키마는 movi_ingestion 소유 → 테이블 생성·변경·삭제 및 데이터 CRUD 전부 가능 (Alembic 포함)
-CREATE SCHEMA IF NOT EXISTS ingestion AUTHORIZATION movi_ingestion;
-ALTER SCHEMA ingestion OWNER TO movi_ingestion;
-REVOKE ALL ON SCHEMA ingestion FROM PUBLIC;
 ALTER ROLE movi_ingestion IN DATABASE movi SET search_path = ingestion;
-
--- Spring(movi_app)은 수집 데이터 읽기 전용: 이후 movi_ingestion이 만드는 테이블에도 자동 적용
-GRANT USAGE ON SCHEMA ingestion TO movi_app;
-GRANT SELECT ON ALL TABLES IN SCHEMA ingestion TO movi_app;
-ALTER DEFAULT PRIVILEGES FOR ROLE movi_ingestion IN SCHEMA ingestion
-  GRANT SELECT ON TABLES TO movi_app;
